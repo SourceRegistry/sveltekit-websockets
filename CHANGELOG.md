@@ -1,3 +1,10 @@
+## [2.0.2](https://github.com/SourceRegistry/sveltekit-websockets/compare/v2.0.1...v2.0.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **vite:** keep the WebSocket entry on watch rebuilds ([f93a2d5](https://github.com/SourceRegistry/sveltekit-websockets/commit/f93a2d5f3b675fbc182c931b19192faaceb04621))
+
 ## [2.0.1](https://github.com/SourceRegistry/sveltekit-websockets/compare/v2.0.0...v2.0.1) (2026-12-16)
 
 
