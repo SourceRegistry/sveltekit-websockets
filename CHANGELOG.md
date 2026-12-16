@@ -1,3 +1,10 @@
+# [2.1.0](https://github.com/SourceRegistry/sveltekit-websockets/compare/v2.0.2...v2.1.0) (2026-12-16)
+
+
+### Features
+
+* support @sveltejs/adapter-bun ([49be631](https://github.com/SourceRegistry/sveltekit-websockets/commit/49be6318d9560922dbd260f468f450fd842c3804))
+
 ## [2.0.2](https://github.com/SourceRegistry/sveltekit-websockets/compare/v2.0.1...v2.0.2) (2026-12-16)
 
 
