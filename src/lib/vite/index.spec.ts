@@ -71,6 +71,40 @@ describe('websockets vite plugin', () => {
         expect(existsSync(buildDir)).toBe(false);
     }));
 
+    // SvelteKit 3 reruns the adapter after every plugin hook on `vite build --watch` rebuilds.
+    const sveltekitConfig = (buildDir: string, watch: object | null) => {
+        const adapter = {
+            runs: 0,
+            async adapt(_builder: unknown) {
+                adapter.runs++;
+                rmSync(buildDir, {recursive: true, force: true});
+                mkdirSync(buildDir);
+                writeFileSync(join(buildDir, 'index.js'), `export const run = ${adapter.runs};\n`);
+            }
+        };
+        const plugins = [{name: 'other'}, {name: 'vite-plugin-sveltekit-setup', api: {options: {adapter}}}];
+        return {adapter, config: {command: 'build' as const, build: {watch}, plugins}};
+    };
+
+    it('wraps the entry after every adapter run in watch mode', () => inTempDir(async (buildDir) => {
+        const {adapter, config} = sveltekitConfig(buildDir, {});
+        websockets().configResolved(config);
+
+        for (const run of [1, 2]) {
+            await adapter.adapt({});
+            expect(readFileSync(join(buildDir, '_index.js'), 'utf-8')).toBe(`export const run = ${run};\n`);
+            expect(readFileSync(join(buildDir, 'index.js'), 'utf-8')).toContain('SvelteKit WebSockets adapter');
+        }
+    }));
+
+    it('leaves the adapter alone outside watch mode', () => inTempDir((buildDir) => {
+        const {adapter, config} = sveltekitConfig(buildDir, null);
+        const {adapt} = adapter;
+        websockets().configResolved(config);
+
+        expect(adapter.adapt).toBe(adapt);
+    }));
+
     it('warns when there is no adapter entry once the build is done', () => inTempDir(async (buildDir) => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
         try {

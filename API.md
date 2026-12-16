@@ -531,7 +531,8 @@ It does two things:
    that imports it, attaches the upgrade handler to its `server`, calls [`shutdown()`](#shutdowntimeout) as
    soon as that server starts closing, and re-exports it. This step is idempotent
    — re-running the build regenerates the wrapper without re-renaming an already-wrapped entrypoint. Nothing is
-   written when there is no `index.js` to wrap, or when a dev server or Vitest closes.
+   written when there is no `index.js` to wrap, or when a dev server or Vitest closes. With
+   `vite build --watch` the entry is patched again after every rebuild.
 
 This currently assumes `@sveltejs/adapter-node`'s build output exports a `server` (a `polka` instance whose
 `.server` is the underlying `http.Server`). Other Node adapters are not supported.

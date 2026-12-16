@@ -72,6 +72,12 @@ export type WebSocketsPluginOptions = {
     unhandledUpgradeTimeout?: number | false;
 };
 
+type ResolvedConfig = {
+    command: 'build' | 'serve';
+    build?: {watch?: unknown};
+    plugins?: readonly {name: string, api?: any}[];
+};
+
 /** Answers an upgrade request nobody took with a 404, so the client doesn't wait forever. */
 const notFound = (socket: Duplex) => {
     const body = 'No WebSocket endpoint at this path';
@@ -149,8 +155,20 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
 
     return {
         name: 'sveltekit-websocket-server',
-        configResolved: (config: {command: 'build' | 'serve'}) => {
+        configResolved: (config: ResolvedConfig) => {
             serving = config.command === 'serve';
+            if (serving || !config.build?.watch) return;
+
+            // On `vite build --watch` rebuilds SvelteKit 3 runs the adapter after every plugin hook, so wrap
+            // the entry as part of the adapter instead. (SvelteKit 2 keeps its adapter under `options.kit`
+            // and runs it before our closeBundle, so it isn't matched here.)
+            const adapter = config.plugins?.find(({name}) => name === 'vite-plugin-sveltekit-setup')?.api?.options?.adapter;
+            if (typeof adapter?.adapt !== 'function') return;
+            const adapt = adapter.adapt;
+            adapter.adapt = async (...args: unknown[]) => {
+                await adapt(...args);
+                writeEntry();
+            };
         },
         configurePreviewServer: (server: {httpServer?: {on(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void} | null}) => {
             server.httpServer?.on('upgrade', onUpgrade);
