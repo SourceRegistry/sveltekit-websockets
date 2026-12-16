@@ -1,8 +1,8 @@
-import {mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {websockets} from './index.js';
 
 type WebSocketsPlugin = ReturnType<typeof websockets>;
@@ -37,6 +37,53 @@ describe('websockets vite plugin', () => {
             rmSync(root, {recursive: true, force: true});
         }
     });
+
+    const inTempDir = async (run: (buildDir: string) => unknown) => {
+        const cwd = process.cwd();
+        const root = mkdtempSync(join(tmpdir(), 'sveltekit-websockets-'));
+        try {
+            process.chdir(root);
+            await run(join(root, 'build'));
+        } finally {
+            process.chdir(cwd);
+            rmSync(root, {recursive: true, force: true});
+        }
+    };
+
+    it('leaves the output alone when a dev server or Vitest closes', () => inTempDir((buildDir) => {
+        const adapterIndex = 'export const server = {};\n';
+        mkdirSync(buildDir);
+        writeFileSync(join(buildDir, 'index.js'), adapterIndex);
+
+        const plugin = websockets();
+        plugin.configResolved({command: 'serve'});
+        plugin.closeBundle.handler();
+
+        expect(readFileSync(join(buildDir, 'index.js'), 'utf-8')).toBe(adapterIndex);
+        expect(existsSync(join(buildDir, '_index.js'))).toBe(false);
+    }));
+
+    it('writes no entry when the bundle closes without an adapter build', () => inTempDir((buildDir) => {
+        const plugin = websockets();
+        plugin.configResolved({command: 'build'});
+        plugin.closeBundle.handler();
+
+        expect(existsSync(buildDir)).toBe(false);
+    }));
+
+    it('warns when there is no adapter entry once the build is done', () => inTempDir(async (buildDir) => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const plugin = websockets();
+            plugin.configResolved({command: 'build'});
+            await plugin.buildApp.handler();
+
+            expect(warn).toHaveBeenCalledWith(expect.stringContaining('no build/index.js'));
+            expect(existsSync(buildDir)).toBe(false);
+        } finally {
+            warn.mockRestore();
+        }
+    }));
 
     // Runs the generated build/index.js against a stub adapter entry and a stub
     // `<package>/server`, then checks the upgrade listener landed on the http server.

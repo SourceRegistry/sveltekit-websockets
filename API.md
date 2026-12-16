@@ -525,12 +525,13 @@ It does two things:
 1. **Dev & preview** — hooks the underlying HTTP server's `'upgrade'` event to
    `websockets.upgrade` for registered routes only, so `.upgrade()` requests work under `vite dev` /
    `vite preview` while other upgrades (Vite's HMR) are left alone.
-2. **Production build (`closeBundle`, after `adapter-node` writes its output)** — patches the built
+2. **Production build (`buildApp`/`closeBundle`, after `adapter-node` writes its output)** — patches the built
    `index.js` in `packageOutputDir` (default `build/`) so the standalone Node server also handles upgrades:
    the original adapter entrypoint is renamed to `_index.js`, and a small wrapper `index.js` is generated
    that imports it, attaches the upgrade handler to its `server`, calls [`shutdown()`](#shutdowntimeout) as
    soon as that server starts closing, and re-exports it. This step is idempotent
-   — re-running the build regenerates the wrapper without re-renaming an already-wrapped entrypoint.
+   — re-running the build regenerates the wrapper without re-renaming an already-wrapped entrypoint. Nothing is
+   written when there is no `index.js` to wrap, or when a dev server or Vitest closes.
 
 This currently assumes `@sveltejs/adapter-node`'s build output exports a `server` (a `polka` instance whose
 `.server` is the underlying `http.Server`). Other Node adapters are not supported.
