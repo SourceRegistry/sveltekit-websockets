@@ -88,7 +88,8 @@ websockets.raw('/legacy', async (req, socket, head) => {
 ### `upgrade(req, socket, head)`
 
 The HTTP `'upgrade'` event handler. Wired up for you by the [Vite plugin](#vite-plugin-internals) in dev
-and by the production adapter patch; call it yourself only if you're integrating with a custom server.
+and by the production adapter patch; call it yourself only if you're integrating with a custom
+`node:http` server.
 
 An upgrade for a path with no registered route gets HTTP `404`. (The dev/preview plugin only passes
 registered routes here; see [Vite plugin internals](#vite-plugin-internals) for the rest.)
@@ -525,7 +526,8 @@ It does two things:
 1. **Dev & preview** — hooks the underlying HTTP server's `'upgrade'` event to
    `websockets.upgrade` for registered routes only, so `.upgrade()` requests work under `vite dev` /
    `vite preview` while other upgrades (Vite's HMR) are left alone.
-2. **Production build (`buildApp`/`closeBundle`, after `adapter-node` writes its output)** — patches the built
+2. **Production build** — detects the adapter in use. For `adapter-bun`, see [Bun](#bun). For `adapter-node`
+   (in `buildApp`/`closeBundle`, after it writes its output), patches the built
    `index.js` in `packageOutputDir` (default `build/`) so the standalone Node server also handles upgrades:
    the original adapter entrypoint is renamed to `_index.js`, and a small wrapper `index.js` is generated
    that imports it, attaches the upgrade handler to its `server`, calls [`shutdown()`](#shutdowntimeout) as
@@ -536,6 +538,21 @@ It does two things:
 
 This currently assumes `@sveltejs/adapter-node`'s build output exports a `server` (a `polka` instance whose
 `.server` is the underlying `http.Server`). Other Node adapters are not supported.
+
+### Bun
+
+With `@sveltejs/adapter-bun` the plugin adds a `websocket` handler to the adapter's `Bun.serve` call while its
+server is bundled, so it also works with `buildOptions.compile`. Connections are native Bun WebSockets, and
+`broadcast()` and `broadcastMessage()` use Bun's pub/sub when called without `filter` or a callback. No options
+or code changes are needed: sockets have the same API as on Node, and `authHandler`, `beforeUpgrade` etc. get a
+request with the usual `url`, `method`, `headers` and `socket.remoteAddress`.
+
+`Bun.serve` doesn't expose the TCP connection, which leaves these differences in production:
+
+- `raw()` endpoints answer `501`, and `req.socket` is only good for reading the client's address.
+- `pause()` on a socket throws.
+- A message far over `maxPayload` (more than twice the largest limit in use, and at least 1 MiB over it) drops
+  the connection, which the client sees as `1006` instead of `1009`.
 
 ### Sharing the dev server's port with HMR
 

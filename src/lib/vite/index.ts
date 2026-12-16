@@ -72,6 +72,16 @@ export type WebSocketsPluginOptions = {
     unhandledUpgradeTimeout?: number | false;
 };
 
+const BUN_ADAPTER = '@sveltejs/adapter-bun';
+/** The entry of adapter-bun's server, which SvelteKit bundles with the app. */
+const BUN_ENTRY = /\/@sveltejs\/adapter-bun\/src\/index\.js$/;
+
+/** Absolute path of the module that adds WebSocket support to `Bun.serve` (`.ts` when run from source). */
+const bunServer = () => {
+    const path = resolve(import.meta.dirname, '../server/bun');
+    return (existsSync(`${path}.js`) ? `${path}.js` : `${path}.ts`).replaceAll('\\', '/');
+};
+
 type ResolvedConfig = {
     command: 'build' | 'serve';
     build?: {watch?: unknown};
@@ -96,6 +106,7 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
     const opts = {packageOutputDir: 'build', unhandledUpgradeTimeout: 5000 as number | false, ...options};
 
     let serving = false;
+    let bun: false | 'found' | 'patched' = false;
 
     // Wraps the adapter-node entry (renamed to _index.js) with one that attaches the upgrade handler.
     // Returns false, writing nothing, when there is no entry to wrap.
@@ -157,12 +168,14 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
         name: 'sveltekit-websocket-server',
         configResolved: (config: ResolvedConfig) => {
             serving = config.command === 'serve';
-            if (serving || !config.build?.watch) return;
+            // SvelteKit 2 keeps the adapter under `options.kit`.
+            const sveltekit = config.plugins?.find(({name}) => name === 'vite-plugin-sveltekit-setup')?.api?.options;
+            bun = (sveltekit?.adapter ?? sveltekit?.kit?.adapter)?.name === BUN_ADAPTER && 'found';
+            if (serving || bun || !config.build?.watch) return;
 
             // On `vite build --watch` rebuilds SvelteKit 3 runs the adapter after every plugin hook, so wrap
-            // the entry as part of the adapter instead. (SvelteKit 2 keeps its adapter under `options.kit`
-            // and runs it before our closeBundle, so it isn't matched here.)
-            const adapter = config.plugins?.find(({name}) => name === 'vite-plugin-sveltekit-setup')?.api?.options?.adapter;
+            // the entry as part of the adapter instead. (SvelteKit 2 runs it before our closeBundle.)
+            const adapter = sveltekit?.adapter;
             if (typeof adapter?.adapt !== 'function') return;
             const adapt = adapter.adapt;
             adapter.adapt = async (...args: unknown[]) => {
@@ -176,6 +189,17 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
         configureServer: (server: {httpServer?: {on(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void} | null}) => {
             server.httpServer?.on('upgrade', onUpgrade);
         },
+        // adapter-bun's server is part of the bundle, so hook into it there instead of wrapping the output. That
+        // also covers watch rebuilds and compiled executables. The import is hoisted but, coming last, runs after
+        // the app's `init` hook.
+        transform: {
+            filter: {id: BUN_ENTRY},
+            handler: (code: string, id: string) => {
+                if (!BUN_ENTRY.test(id.replaceAll('\\', '/'))) return;
+                bun = 'patched';
+                return {code: `${code}\nimport {Bun} from ${JSON.stringify(bunServer())};\n`, map: null};
+            }
+        },
         // SvelteKit 2 runs the adapter while closing the bundle. Vite also calls this hook when the dev server
         // or Vitest closes, after a failed build and before the adapter has run, so it must not assume there
         // is an entry to wrap.
@@ -183,7 +207,7 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
             sequential: true,
             order: 'post', // Ensures this runs last in the writeBundle sequence
             handler: () => {
-                if (!serving) writeEntry();
+                if (!serving && !bun) writeEntry();
             }
         },
         // SvelteKit 3 runs the adapter (which empties the output directory) in its own
@@ -192,11 +216,18 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
         buildApp: {
             order: 'post',
             handler: async () => {
+                if (bun === 'patched') return;
+                if (bun) {
+                    throw new Error(
+                        `${_package.name}: could not add WebSocket support to ${BUN_ADAPTER}, ` +
+                        'its server entry was not part of the build'
+                    );
+                }
                 if (writeEntry()) return;
                 console.warn(styleText('yellow',
                     `${_package.name}: no ${opts.packageOutputDir}/index.js to add WebSocket support to. ` +
-                    'Place websockets() after sveltekit() in `plugins`, use @sveltejs/adapter-node and set ' +
-                    '`packageOutputDir` to its `out` directory.'
+                    'Place websockets() after sveltekit() in `plugins`, use @sveltejs/adapter-node (with ' +
+                    '`packageOutputDir` set to its `out` directory) or @sveltejs/adapter-bun.'
                 ));
             }
         }

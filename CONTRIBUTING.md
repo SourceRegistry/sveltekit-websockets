@@ -19,6 +19,9 @@ npm run dev
    npm run build   # svelte-package + publint
    ```
 
+   With [Bun](https://bun.com) installed, the tests also compare `Bun.serve` with `node:http`
+   (`src/lib/server/parity.spec.ts`). Without it they are skipped locally, but CI runs them.
+
 4. Open a Pull Request against `main`.
 
 ## Commit messages
@@ -34,7 +37,7 @@ src/
 ├── lib/
 │   ├── client/   # Svelte WebSocket component + Action/ActionSocket helpers
 │   ├── server/   # WebSocketEndpointController, ReferencedWebSocket, routing
-│   └── vite/     # Vite plugin: dev/preview upgrade hook + adapter-node patch
+│   └── vite/     # Vite plugin: dev/preview upgrade hook + adapter-node and adapter-bun patches
 └── routes/       # Example SvelteKit route used by `npm run dev`
 ```
 

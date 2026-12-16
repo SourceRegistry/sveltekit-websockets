@@ -97,6 +97,42 @@ describe('websockets vite plugin', () => {
         }
     }));
 
+    const bunConfig = {
+        command: 'build' as const,
+        plugins: [{name: 'vite-plugin-sveltekit-setup', api: {options: {adapter: {name: '@sveltejs/adapter-bun'}}}}]
+    };
+    const bunEntry = '/app/node_modules/@sveltejs/adapter-bun/src/index.js';
+
+    it("hooks into adapter-bun's server entry and leaves its output alone", () => inTempDir(async (buildDir) => {
+        const output = "import './server/adapter-index.js';\n";
+        mkdirSync(buildDir);
+        writeFileSync(join(buildDir, 'index.js'), output);
+
+        const plugin = websockets();
+        plugin.configResolved(bunConfig);
+        const result = plugin.transform.handler('const server = Bun.serve(options);', bunEntry);
+        plugin.closeBundle.handler();
+        await plugin.buildApp.handler();
+
+        const [, module] = result!.code.match(/^const server = Bun\.serve\(options\);\nimport {Bun} from "(.+)";\n$/)!;
+        expect(existsSync(module)).toBe(true);
+        expect(readFileSync(join(buildDir, 'index.js'), 'utf-8')).toBe(output);
+    }));
+
+    it('leaves other modules alone', () => {
+        const {transform} = websockets();
+
+        expect(transform.handler('', '/app/src/index.js')).toBeUndefined();
+        expect(transform.handler('', bunEntry.replace('index.js', 'handler.js'))).toBeUndefined();
+    });
+
+    it('fails the build when it could not hook into adapter-bun', async () => {
+        const plugin = websockets();
+        plugin.configResolved(bunConfig);
+
+        await expect(plugin.buildApp.handler()).rejects.toThrow(/could not add WebSocket support to @sveltejs\/adapter-bun/);
+    });
+
     it('leaves the adapter alone outside watch mode', () => inTempDir((buildDir) => {
         const {adapter, config} = sveltekitConfig(buildDir, null);
         const {adapt} = adapter;

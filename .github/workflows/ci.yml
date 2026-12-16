@@ -27,6 +27,8 @@ jobs:
           registry-url: "https://registry.npmjs.org/"
       - name: Install dependencies
         run: npm install
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       - name: Run tests
