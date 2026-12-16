@@ -7,8 +7,8 @@
 Typed WebSocket infrastructure for **SvelteKit** — per-request or continuous connections, full back-end lifecycle,
 and a reactive Svelte component for the client.
 
-> ⚠️ **Node-only.** This package requires `@sveltejs/adapter-node`. WebSockets are not supported on
-> serverless or edge adapters.
+> ⚠️ **Node and Bun only.** This package requires `@sveltejs/adapter-node` or `@sveltejs/adapter-bun`.
+> WebSockets are not supported on serverless or edge adapters.
 
 ---
 
@@ -52,15 +52,16 @@ export default defineConfig({
 });
 ```
 
-Without the plugin, `.upgrade()` requests fail in dev and preview (production builds on `adapter-node` are
-patched automatically at build time; SvelteKit 2 and 3, `adapter-node` 5 and 6). Keep `websockets()` after
+The plugin detects your adapter and adds WebSocket support to the production build: `adapter-node` 5 and 6
+(SvelteKit 2 and 3) or `adapter-bun` 1 (SvelteKit 3), where connections are handled natively by `Bun.serve`.
+Your code is the same on both; see [Bun](./API.md#bun) for the few differences. Keep `websockets()` after
 `sveltekit()`: on SvelteKit 3 the build entry is written after the adapter has run, in plugin order.
 
 In dev and preview the plugin only takes upgrade requests for registered routes and leaves the rest to
 Vite, so HMR keeps working on the dev server's port. (Earlier versions required `server.ws.port` to be set
 to a separate port; that is no longer needed, and leaving it set is harmless.)
 
-On `adapter-node`, the generated production entry closes all WebSockets (code `1001`) as soon as the server
+In production the server closes all WebSockets (code `1001`) as soon as the server
 starts shutting down (SIGINT/SIGTERM), so shutdown doesn't hang on open connections.
 
 ### 2. Per-request WebSockets (`use()`)

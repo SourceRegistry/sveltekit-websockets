@@ -128,12 +128,20 @@ export const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
 /** Default `WebSocketEndpointConfig.heartbeat` interval: 30 seconds. */
 export const DEFAULT_HEARTBEAT = 30_000;
 
+// Marks sockets that behave like a ReferencedWebSocket without extending the class (see adoptSocket).
+const REFERENCED = Symbol.for('sveltekit-websockets.referenced');
+
 // Enhanced socket with better metadata tracking
 /**
  * @typeParam In - messages this socket receives (decoded by {@link ReferencedWebSocket.onMessage})
  * @typeParam Out - messages this socket sends with {@link ReferencedWebSocket.sendMessage}
  */
 export class ReferencedWebSocket<In = unknown, Out = unknown> extends WebSocket {
+    static [Symbol.hasInstance](value: unknown): boolean {
+        return Function.prototype[Symbol.hasInstance].call(this, value)
+            || (this === ReferencedWebSocket && typeof value === 'object' && value !== null && REFERENCED in value);
+    }
+
     private _ref: string = randomUUID();
     private _connectedAt: number = Date.now();
 
@@ -224,7 +232,7 @@ export class ReferencedWebSocket<In = unknown, Out = unknown> extends WebSocket 
             cb(error as Error);
             return;
         }
-        super.send(data, cb);
+        this.send(data, cb);
     }
 
     /**
@@ -343,6 +351,49 @@ export class ReferencedWebSocket<In = unknown, Out = unknown> extends WebSocket 
     }
 }
 
+const REFERENCED_MEMBERS = ['ref', 'connectedAt', 'uptime', 'sendMessage', 'onMessage'] as const;
+
+/**
+ * Gives a socket that isn't a {@link ReferencedWebSocket} instance the same members. Bun replaces `ws` with its
+ * own implementation, which ignores the `WebSocket` option, and `Bun.serve` sockets are no `ws` sockets at all.
+ */
+function adoptSocket(socket: object): ReferencedWebSocket {
+    if (socket instanceof ReferencedWebSocket) return socket;
+    for (const name of REFERENCED_MEMBERS) {
+        Object.defineProperty(socket, name, Object.getOwnPropertyDescriptor(ReferencedWebSocket.prototype, name)!);
+    }
+    return Object.assign(socket, {
+        [REFERENCED]: true,
+        _ref: randomUUID(),
+        _connectedAt: Date.now(),
+        codec: resolveCodec(undefined),
+        metadata: {}
+    }) as unknown as ReferencedWebSocket;
+}
+
+/** Sockets of a server with built-in pub/sub (Bun), so a broadcast is one native call. */
+type NativeBroadcast = {
+    nativeBroadcast?: {
+        subscribe(topic: string): void;
+        /** Returns `false` when the message has to be sent to each socket instead. */
+        publish(topic: string, data: BufferLike, options: WebSocketSendOptions): boolean;
+    }
+};
+
+/** A `maxPayload` in bytes, `0` meaning unlimited. */
+const payloadLimit = (maxPayload: number = DEFAULT_MAX_PAYLOAD) =>
+    Number.isFinite(maxPayload) && maxPayload > 0 ? Math.floor(maxPayload) : 0;
+
+/** The largest `maxPayload` any endpoint asked for, for servers that only have a single limit (Bun). */
+const largestPayload: { limit: number, onRaise?: () => void } = {limit: DEFAULT_MAX_PAYLOAD};
+
+const raisePayloadLimit = (maxPayload: number | undefined) => {
+    const limit = payloadLimit(maxPayload);
+    if (largestPayload.limit === 0 || (limit !== 0 && limit <= largestPayload.limit)) return;
+    largestPayload.limit = limit;
+    largestPayload.onRaise?.();
+};
+
 // Enhanced pending key tracking
 interface PendingKey {
     key: string;
@@ -440,6 +491,8 @@ export class WebSocketEndpointController<In = unknown, Out = unknown> extends Ev
         return this._config;
     }
 
+    private readonly topic = `sveltekit-websockets:${randomUUID()}`;
+
     /** The codec used by `sendMessage`, `onMessage` and `broadcastMessage`. */
     readonly codec: Codec;
 
@@ -447,6 +500,7 @@ export class WebSocketEndpointController<In = unknown, Out = unknown> extends Ev
         super();
         this._config = {useConnectionKeys: true, ..._config};
         this.codec = resolveCodec(this._config.codec);
+        raisePayloadLimit(this._config.maxPayload);
 
         this.cleanupTimer = setInterval(() => this.cleanupExpiredState(), 30000);
         this.cleanupTimer.unref?.();
@@ -643,6 +697,7 @@ export class WebSocketEndpointController<In = unknown, Out = unknown> extends Ev
             ws.codec = this.codec;
             this.sockets.set(ws.ref, ws);
             this.watchHeartbeat(ws);
+            if (this.config.limit !== 1) (ws as NativeBroadcast).nativeBroadcast?.subscribe(this.topic);
 
             // Setup timeout
             if (this.config.timeout && this.config.timeout > 0) {
@@ -773,6 +828,11 @@ export class WebSocketEndpointController<In = unknown, Out = unknown> extends Ev
         fin?: boolean;
         filter?: (ws: ReferencedWebSocket<In, Out>) => boolean;
     }, cb?: (errors: Error[]) => void): void {
+        if (!options?.filter && !cb && this.config.limit !== 1) {
+            const first = this.sockets.values().next().value as NativeBroadcast | undefined;
+            if (first?.nativeBroadcast?.publish(this.topic, data, options ?? {})) return;
+        }
+
         const errors: Error[] = [];
         const sockets = options?.filter
             ? Array.from(this.sockets.values()).filter(options.filter)
@@ -1219,13 +1279,18 @@ function routePath(route: string | RequestEventLike | URL): string {
 }
 
 /**
- * Rejects an upgrade request with a plain HTTP response. `code` must be an HTTP error status (`400`–`599`);
- * anything else (such as a WebSocket close code) is sent as `400`.
+ * The HTTP response refusing an upgrade. `code` must be an HTTP error status (`400`–`599`); anything else (such
+ * as a WebSocket close code) is sent as `400`.
  */
-function rejectUpgrade(socket: Duplex, code: number, reason: string, headers: Record<string, string> = {}) {
-    const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code : 400;
+const rejectionResponse = (code: number, reason: string) => ({
+    status: Number.isInteger(code) && code >= 400 && code <= 599 ? code : 400,
     // The reason becomes the response body; strip line breaks so it can't inject headers.
-    const body = String(reason ?? '').replace(/[\r\n]+/g, ' ');
+    body: String(reason ?? '').replace(/[\r\n]+/g, ' ')
+});
+
+/** Rejects an upgrade request on a `node:http` server with a plain HTTP response. */
+function rejectUpgrade(socket: Duplex, code: number, reason: string, headers: Record<string, string> = {}) {
+    const {status, body} = rejectionResponse(code, reason);
     if (!socket.writable) {
         socket.destroy();
         return;
@@ -1242,6 +1307,93 @@ function rejectUpgrade(socket: Duplex, code: number, reason: string, headers: Re
     );
 }
 
+/**
+ * The client's first protocol that doesn't carry a connection key, so the key is never echoed back. (A browser
+ * fails the handshake unless one of its offered protocols is selected.)
+ */
+const selectProtocol = (protocols: Iterable<string>): string | undefined => {
+    for (const protocol of protocols) {
+        if (!protocol.startsWith(KEY_PROTOCOL_PREFIX)) return protocol;
+    }
+    return undefined;
+};
+
+/**
+ * What answering an upgrade request needs from the server it arrived on: `node:http` (see `WebSockets.upgrade`)
+ * or `Bun.serve` (see `bun.ts`).
+ * @internal
+ */
+export interface UpgradeTransport {
+    /** The client went away while a check was pending. */
+    gone(): boolean;
+    /** Calls `listener` when the connection closes, at least when that happens before the handshake. */
+    onClose(listener: () => void): void;
+    accept(maxPayload: number | undefined, onSocket: (ws: ReferencedWebSocket) => unknown): void;
+    reject(code: number, reason: string, headers?: Record<string, string>): void;
+    destroy(error?: Error): void;
+    raw(controller: WebSocketRawEndpointController): MaybePromise<void>;
+}
+
+/** Runs the checks of the endpoint an upgrade request is for, then accepts or rejects it. */
+async function handleUpgrade(req: IncomingMessage, head: Buffer, transport: UpgradeTransport): Promise<void> {
+    try {
+        const controller = allowed_routes.get(parseUrl(req).pathname);
+        if (!controller) {
+            transport.reject(404, 'No WebSocket endpoint at this path');
+            return;
+        }
+        if (controller instanceof WebSocketEndpointController) {
+            const rejection = await controller.authorize(req);
+            if (rejection) {
+                transport.reject(rejection.status, rejection.reason, rejection.headers);
+                return;
+            }
+            if (!controller.beforeUpgrade) {
+                controller.beforeUpgrade = ({accept}) => accept();
+            }
+            await controller.beforeUpgrade({
+                req, head,
+                accept: () => {
+                    if (transport.gone()) {
+                        transport.destroy();
+                        return;
+                    }
+                    transport.accept(controller.config.maxPayload, (ws) => controller.add(ws, req));
+                },
+                decline: (reason, code = 400) => transport.reject(code, reason)
+            });
+        } else if (controller instanceof WebSocketRequestEndpointController) {
+            const endpoint = controller.claim(connectionKey(req) ?? null);
+            if (!endpoint) {
+                transport.reject(403, 'Invalid or expired connection key');
+                return;
+            }
+            const rejection = await endpoint.authorize(req);
+            if (rejection || transport.gone()) {
+                endpoint.destroy();
+                if (rejection) transport.reject(rejection.status, rejection.reason, rejection.headers);
+                else transport.destroy();
+                return;
+            }
+            // Release the endpoint if the client goes away before the handshake completes.
+            let upgraded = false;
+            transport.onClose(() => {
+                if (!upgraded) endpoint.destroy();
+            });
+            transport.accept(endpoint.config.maxPayload, async (ws) => {
+                upgraded = true;
+                if (!await endpoint.add(ws, req)) {
+                    endpoint.destroy();
+                }
+            });
+        } else if (controller instanceof WebSocketRawEndpointController) {
+            await transport.raw(controller);
+        }
+    } catch (error) {
+        transport.destroy(error as Error);
+    }
+}
+
 const allowed_routes = new Map<string, GenericWebSocketEndpointController>();
 
 // `maxPayload` is a server-level option in `ws`, so there is one (cheap, port-less) server per limit in use.
@@ -1250,18 +1402,11 @@ const createServer = (maxPayload: number) => new WebSocketServer({
     clientTracking: false,
     maxPayload,
     WebSocket: ReferencedWebSocket,
-    // Answer with the client's first protocol that doesn't carry a connection key, so the key is never
-    // echoed back. (A browser fails the handshake unless one of its offered protocols is selected.)
-    handleProtocols: (protocols) => {
-        for (const protocol of protocols) {
-            if (!protocol.startsWith(KEY_PROTOCOL_PREFIX)) return protocol;
-        }
-        return false;
-    },
+    handleProtocols: (protocols) => selectProtocol(protocols) ?? false,
 });
 const servers = new Map<number, ReturnType<typeof createServer>>();
-const serverFor = (maxPayload: number = DEFAULT_MAX_PAYLOAD) => {
-    const limit = Number.isFinite(maxPayload) && maxPayload > 0 ? Math.floor(maxPayload) : 0;
+const serverFor = (maxPayload?: number) => {
+    const limit = payloadLimit(maxPayload);
     let server = servers.get(limit);
     if (!server) {
         server = createServer(limit);
@@ -1376,71 +1521,29 @@ export const WebSockets = {
         const onSocketError = () => socket.destroy();
         socket.on('error', onSocketError);
         const handOver = () => socket.off('error', onSocketError);
-        // The client went away while a check was pending.
-        const gone = () => socket.destroyed || !socket.writable;
 
-        try {
-            const url = parseUrl(req);
-            const controller = allowed_routes.get(url.pathname);
-            if (!controller) {
-                rejectUpgrade(socket, 404, 'No WebSocket endpoint at this path');
-                return;
-            }
-            if (controller instanceof WebSocketEndpointController) {
-                const rejection = await controller.authorize(req);
-                if (rejection) {
-                    rejectUpgrade(socket, rejection.status, rejection.reason, rejection.headers);
-                    return;
-                }
-                if (!controller.beforeUpgrade) {
-                    controller.beforeUpgrade = ({accept}) => accept();
-                }
-                await controller.beforeUpgrade({
-                    req, head,
-                    accept: () => {
-                        if (gone()) {
-                            socket.destroy();
-                            return;
-                        }
-                        handOver();
-                        serverFor(controller.config.maxPayload)
-                            .handleUpgrade(req, socket, head, (ws, req) => controller.add(ws, req));
-                    },
-                    decline: (reason, code = 400) => rejectUpgrade(socket, code, reason)
-                });
-            } else if (controller instanceof WebSocketRequestEndpointController) {
-                const endpoint = controller.claim(connectionKey(req) ?? null);
-                if (!endpoint) {
-                    rejectUpgrade(socket, 403, 'Invalid or expired connection key');
-                    return;
-                }
-                const rejection = await endpoint.authorize(req);
-                if (rejection || gone()) {
-                    endpoint.destroy();
-                    if (rejection) rejectUpgrade(socket, rejection.status, rejection.reason, rejection.headers);
-                    else socket.destroy();
-                    return;
-                }
-                // Release the endpoint if the client goes away before the handshake completes.
-                let upgraded = false;
-                socket.once('close', () => {
-                    if (!upgraded) endpoint.destroy();
-                });
+        await handleUpgrade(req, head, {
+            gone: () => socket.destroyed || !socket.writable,
+            onClose: (listener) => socket.once('close', listener),
+            accept: (maxPayload, onSocket) => {
                 handOver();
-                serverFor(endpoint.config.maxPayload).handleUpgrade(req, socket, head, async (ws, req) => {
-                    upgraded = true;
-                    if (!await endpoint.add(ws, req)) {
-                        endpoint.destroy();
-                    }
-                });
-            } else if (controller instanceof WebSocketRawEndpointController) {
+                serverFor(maxPayload).handleUpgrade(req, socket, head, (ws) => onSocket(adoptSocket(ws)));
+            },
+            reject: (code, reason, headers) => rejectUpgrade(socket, code, reason, headers),
+            destroy: (error) => socket.destroy(error),
+            raw: (controller) => {
                 handOver();
-                await controller.handle(req, socket, head);
+                return controller.handle(req, socket, head);
             }
-        } catch (error) {
-            socket.destroy(error as Error);
-        }
+        });
     },
+
+    /**
+     * What the Bun server needs, reached through the shared `globalThis.websockets` so that it uses the same
+     * routes as the app even when the bundle holds a second copy of this module.
+     * @internal
+     */
+    internals: {handleUpgrade, adoptSocket, selectProtocol, rejectionResponse, payloadLimit, largestPayload},
 };
 
 if (!globalThis.websockets) {
