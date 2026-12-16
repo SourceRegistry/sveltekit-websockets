@@ -1,12 +1,12 @@
 import {WebSockets} from "../server/index.js";
 import type {IncomingMessage} from "node:http";
-import {resolve, join, dirname} from 'node:path';
+import {resolve, join} from 'node:path';
 import {styleText} from 'node:util';
 import type {Duplex} from "node:stream";
 import type {Socket} from "node:net";
 import {STATUS_CODES} from "node:http";
 
-import {readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, rmSync} from 'node:fs';
+import {readFileSync, writeFileSync, existsSync, renameSync, rmSync} from 'node:fs';
 
 // Get the package name from package.json
 const getPackageJSON = () => {
@@ -61,18 +61,6 @@ export * from "./_index.js";
 export default adapter;
 `;
 
-// Ensure the parent directory exists before writing a file
-const ensureDirExists = (filePath: string) => {
-    const dir = dirname(filePath);
-    if (!existsSync(dir)) {
-        try {
-            mkdirSync(dir, {recursive: true});
-        } catch (err) {
-            throw err; // Re-throw to make the error visible in the build process
-        }
-    }
-};
-
 export type WebSocketsPluginOptions = {
     /** adapter-node's output directory, whose `index.js` is wrapped at build time. Default `'build'`. */
     packageOutputDir?: string;
@@ -101,31 +89,32 @@ const notFound = (socket: Duplex) => {
 export const websockets = (options: WebSocketsPluginOptions = {}) => {
     const opts = {packageOutputDir: 'build', unhandledUpgradeTimeout: 5000 as number | false, ...options};
 
+    let serving = false;
+
     // Wraps the adapter-node entry (renamed to _index.js) with one that attaches the upgrade handler.
+    // Returns false, writing nothing, when there is no entry to wrap.
     const writeEntry = () => {
         try {
             // Use the absolute path and ensure no leading slash in join
             const outputDir = resolve(process.cwd(), opts.packageOutputDir);
             const filePath = join(outputDir, 'index.js');
 
+            if (!existsSync(filePath)) return false;
+
             console.log(styleText(['cyan', 'bold'], `> Using ${_package.name}`));
 
-            // Ensure the filepath directory exists
-            ensureDirExists(filePath);
-
-            if (existsSync(filePath)) {
-                const indexContents = readFileSync(filePath, 'utf-8');
-                if (!indexContents.includes('SvelteKit WebSockets adapter')) {
-                    const oldIndexPath = join(outputDir, '_index.js');
-                    rmSync(oldIndexPath, {force: true});
-                    console.log(styleText(['yellow', 'italic'], `  - Renaming existing ${opts.packageOutputDir}/index.js -> ${opts.packageOutputDir}/_index.js`));
-                    renameSync(filePath, oldIndexPath);
-                }
+            const indexContents = readFileSync(filePath, 'utf-8');
+            if (!indexContents.includes('SvelteKit WebSockets adapter')) {
+                const oldIndexPath = join(outputDir, '_index.js');
+                rmSync(oldIndexPath, {force: true});
+                console.log(styleText(['yellow', 'italic'], `  - Renaming existing ${opts.packageOutputDir}/index.js -> ${opts.packageOutputDir}/_index.js`));
+                renameSync(filePath, oldIndexPath);
             }
 
             // Write the template to app.js file
             writeFileSync(filePath, template(), {encoding: 'utf8'});
             console.log(styleText('green', '  ✔ done'));
+            return true;
         } catch (err) {
             console.log(styleText(['redBright'], 'Failed to write websocket adapter file:'), err);
             throw err; // Re-throw to make the error visible in the build process
@@ -160,24 +149,38 @@ export const websockets = (options: WebSocketsPluginOptions = {}) => {
 
     return {
         name: 'sveltekit-websocket-server',
+        configResolved: (config: {command: 'build' | 'serve'}) => {
+            serving = config.command === 'serve';
+        },
         configurePreviewServer: (server: {httpServer?: {on(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void} | null}) => {
             server.httpServer?.on('upgrade', onUpgrade);
         },
         configureServer: (server: {httpServer?: {on(event: 'upgrade', listener: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void} | null}) => {
             server.httpServer?.on('upgrade', onUpgrade);
         },
-        // SvelteKit 2 runs the adapter while closing the bundle.
+        // SvelteKit 2 runs the adapter while closing the bundle. Vite also calls this hook when the dev server
+        // or Vitest closes, after a failed build and before the adapter has run, so it must not assume there
+        // is an entry to wrap.
         closeBundle: {
             sequential: true,
             order: 'post', // Ensures this runs last in the writeBundle sequence
-            handler: writeEntry
+            handler: () => {
+                if (!serving) writeEntry();
+            }
         },
         // SvelteKit 3 runs the adapter (which empties the output directory) in its own
         // `buildApp` hook with order 'post'. Post hooks run in plugin order, so this one
         // runs after it as long as websockets() comes after sveltekit() in `plugins`.
         buildApp: {
             order: 'post',
-            handler: async () => writeEntry()
+            handler: async () => {
+                if (writeEntry()) return;
+                console.warn(styleText('yellow',
+                    `${_package.name}: no ${opts.packageOutputDir}/index.js to add WebSocket support to. ` +
+                    'Place websockets() after sveltekit() in `plugins`, use @sveltejs/adapter-node and set ' +
+                    '`packageOutputDir` to its `out` directory.'
+                ));
+            }
         }
     } satisfies import('vite').Plugin;
 };
