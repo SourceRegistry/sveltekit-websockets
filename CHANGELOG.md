@@ -1,3 +1,10 @@
+## [2.0.1](https://github.com/SourceRegistry/sveltekit-websockets/compare/v2.0.0...v2.0.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **vite:** don't write a build entry without an adapter build ([6b8af4d](https://github.com/SourceRegistry/sveltekit-websockets/commit/6b8af4d4ca0eeb6b3a53bcf5e3468a9b7f911d71))
+
 # [2.0.0](https://github.com/SourceRegistry/sveltekit-websockets/compare/v1.0.10...v2.0.0) (2026-11-22)
 
 
